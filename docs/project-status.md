@@ -1,5 +1,10 @@
 # Codex worker component status
 
+The compatibility fix is published at `423d4e8`. The workspace v3
+provider-isolated browser retry passed with two fixture humans, zero Codex
+turns and verified base recovery. The live-turn matrix remains open.
+[Workspace acceptance status](https://github.com/thoughtkhoral/thought-khoral/blob/main/docs/codex-conversation-status.md)
+
 ## Local runtime correction — 2026-11-23
 
 The approved [Task 9 native startup correction](../.ai/specs/how/codex-chat-agent.md#approved-task-9-native-startup-compatibility--2026-11-23)
