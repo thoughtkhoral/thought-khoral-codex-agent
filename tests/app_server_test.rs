@@ -551,3 +551,26 @@ async fn server_notification_timestamp_is_not_accepted_on_responses() {
     );
     server.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn bound_turn_accepts_only_the_configured_skill_discovery_warning() {
+    for variant in [
+        "valid", "missing", "null", "foreign", "extra", "path", "feature",
+    ] {
+        let fixture = Fixture::new(&format!("feature_warning:{variant}"));
+        let mut server = AppServer::spawn(fixture.config.clone()).await.unwrap();
+        let result = server.execute(request(), |_| async { Ok(()) }).await;
+        match variant {
+            "valid" => assert_eq!(
+                result.unwrap().reply["assistantText"],
+                "Maya proposed green."
+            ),
+            "foreign" => assert_eq!(result.unwrap_err(), RuntimeError::ContextMismatch),
+            _ => assert_eq!(
+                result.unwrap_err(),
+                RuntimeError::RuntimeUnavailable,
+                "{variant}"
+            ),
+        }
+    }
+}

@@ -115,6 +115,7 @@ static NATIVE: LazyLock<HashMap<&'static str, jsonschema::Validator>> = LazyLock
         "TurnStartResponse",
         "ModelListResponse",
         "ConfigWarningNotification",
+        "WarningNotification",
         "RemoteControlStatusChangedNotification",
         "ThreadStartedNotification",
         "TurnStartedNotification",

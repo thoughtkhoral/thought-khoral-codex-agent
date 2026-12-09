@@ -949,6 +949,13 @@ unchanged. Unknown notifications, client/tool requests, malformed metadata,
 extra fields, unexpected identities and unsupported controls remain rejected.
 Catalog discovery must not silently queue and ignore unhandled notifications.
 
+During a bound turn, the worker may consume the native `warning` about the
+configured `skip_host_skill_discovery` feature. Require the exact observed
+message naming only that feature and the configured native home's
+`config.toml`, the current thread ID, and exactly the two schema fields
+`message` and `threadId`. This applies also to a notification queued while
+awaiting the turn/start response. All other thread warnings fail closed.
+
 Keep the CLI, fixed catalog/tool controls, no-tools policy, read-only workspace,
 service-owned native home, authentication, credential isolation, model defaults,
 limits, recovery and public APIs unchanged. Do not import host config/sessions.

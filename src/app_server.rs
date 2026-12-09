@@ -504,6 +504,23 @@ impl AppServer {
                 return Err(RuntimeError::ContextMismatch);
             }
             match method {
+                "warning" => {
+                    validate_native("WarningNotification", params)?;
+                    let expected = format!(
+                        concat!(
+                            "Under-development features enabled: skip_host_skill_discovery. ",
+                            "Under-development features are incomplete and may behave unpredictably. ",
+                            "To suppress this warning, set `suppress_unstable_features_warning = true` in {}."
+                        ),
+                        self.config.native_home.join("config.toml").display()
+                    );
+                    if params["threadId"].as_str() != Some(thread.as_str())
+                        || params["message"] != expected
+                        || params.as_object().is_none_or(|fields| fields.len() != 2)
+                    {
+                        return Err(RuntimeError::RuntimeUnavailable);
+                    }
+                }
                 "thread/started" => validate_native("ThreadStartedNotification", params)?,
                 "turn/started" => validate_native("TurnStartedNotification", params)?,
                 "item/started" => {

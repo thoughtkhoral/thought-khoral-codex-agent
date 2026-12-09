@@ -130,6 +130,20 @@ for line in sys.stdin:
             thread = {'id': thread_id, 'cliVersion': '0.160.0', 'createdAt': 1, 'updatedAt': 1, 'cwd': params['cwd'], 'ephemeral': False, 'modelProvider': 'openai', 'preview': '', 'projectId': None, 'sessionId': 'synthetic-session', 'source': 'appServer', 'status': {'type': 'idle'}, 'turns': []}
             response(request, {'thread': thread, 'model': params['model'], 'reasoningEffort': None if args.scenario == 'null_effort' else params['config']['model_reasoning_effort'], 'modelProvider': 'openai', 'approvalPolicy': 'never', 'approvalsReviewer': 'user', 'cwd': params['cwd'], 'sandbox': {'type': 'readOnly', 'networkAccess': False}})
         elif method == 'turn/start':
+            if args.scenario.startswith('feature_warning:'):
+                variant = args.scenario.split(':')[1]
+                message = ('Under-development features enabled: skip_host_skill_discovery. '
+                           'Under-development features are incomplete and may behave unpredictably. '
+                           'To suppress this warning, set `suppress_unstable_features_warning = true` '
+                           f'in {os.environ["CODEX_HOME"]}/config.toml.')
+                notice = {'message': message, 'threadId': thread_id}
+                if variant == 'missing': del notice['threadId']
+                if variant == 'null': notice['threadId'] = None
+                if variant == 'foreign': notice['threadId'] = 'another-thread'
+                if variant == 'extra': notice['extra'] = True
+                if variant == 'path': notice['message'] = message.replace(os.environ['CODEX_HOME'], '/elsewhere')
+                if variant == 'feature': notice['message'] = message.replace('skip_host_skill_discovery', 'other_feature')
+                emit({'method': 'warning', 'params': notice, 'emittedAtMs': 1795440000000})
             if args.scenario == 'rpc_wrong_id':
                 emit({'id': 999, 'result': {'turn': turn()}})
                 continue
