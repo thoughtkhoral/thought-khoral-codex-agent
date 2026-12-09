@@ -620,6 +620,9 @@ impl AppServer {
                     settings["reroutedModel"] = json!(model);
                     usage.reset(model.to_owned());
                 }
+                "account/rateLimits/updated" => {
+                    validate_native("AccountRateLimitsUpdatedNotification", params)?;
+                }
                 "thread/tokenUsage/updated" => {
                     validate_native("ThreadTokenUsageUpdatedNotification", params)?;
                     usage.report(params, Utc::now());

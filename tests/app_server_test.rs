@@ -574,3 +574,37 @@ async fn bound_turn_accepts_only_the_configured_skill_discovery_warning() {
         }
     }
 }
+
+#[tokio::test]
+async fn rate_limit_notifications_are_private_and_must_match_the_native_schema() {
+    for variant in [
+        "sparse",
+        "full",
+        "nested_extra",
+        "wrong_type",
+        "snapshot_extra",
+        "top_extra",
+        "request",
+        "failed_turn",
+    ] {
+        let fixture = Fixture::new(&format!("rate_limits:{variant}"));
+        let mut server = AppServer::spawn(fixture.config.clone()).await.unwrap();
+        let result = server.execute(request(), |_| async { Ok(()) }).await;
+        match variant {
+            "sparse" | "full" => {
+                let reply = result.unwrap().reply;
+                assert_eq!(reply["assistantText"], "Maya proposed green.");
+                assert!(!reply.to_string().contains("Synthetic private"));
+                assert!(!reply.to_string().contains("rateLimits"));
+            }
+            "request" | "failed_turn" => {
+                assert_eq!(result.unwrap_err(), RuntimeError::ExecutionFailed)
+            }
+            _ => assert_eq!(
+                result.unwrap_err(),
+                RuntimeError::RuntimeUnavailable,
+                "{variant}"
+            ),
+        }
+    }
+}

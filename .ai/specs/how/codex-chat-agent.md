@@ -956,6 +956,13 @@ message naming only that feature and the configured native home's
 `message` and `threadId`. This applies also to a notification queued while
 awaiting the turn/start response. All other thread warnings fail closed.
 
+During a bound turn, consume the native `account/rateLimits/updated`
+notification as private informational metadata. Validate the pinned notification,
+snapshot, and nested object schemas with undeclared properties rejected. The
+metadata must not enter a room reply, effective settings, usage calculations,
+worker receipts, or logs. Do not fetch account data. RPC errors, failed turns,
+and unexpected notifications continue through their existing failure paths.
+
 Keep the CLI, fixed catalog/tool controls, no-tools policy, read-only workspace,
 service-owned native home, authentication, credential isolation, model defaults,
 limits, recovery and public APIs unchanged. Do not import host config/sessions.

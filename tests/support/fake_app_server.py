@@ -217,6 +217,29 @@ for line in sys.stdin:
             if args.scenario == 'delayed_success':
                 import time
                 time.sleep(0.5)
+            if args.scenario.startswith('rate_limits:'):
+                variant = args.scenario.split(':')[1]
+                limits = dict.fromkeys(('limitName', 'normalModelSlug', 'primary', 'secondary',
+                                        'credits', 'individualLimit', 'spendControlReached',
+                                        'planType', 'rateLimitReachedType'))
+                limits['limitId'] = 'codex'
+                metadata = {'rateLimits': limits}
+                if variant in ('full', 'nested_extra'):
+                    limits['limitName'] = 'Synthetic private limit name'
+                    limits['primary'] = {'usedPercent': 42, 'resetsAt': None, 'windowDurationMins': 300}
+                    limits['credits'] = {'balance': 'Synthetic private balance', 'hasCredits': True, 'unlimited': False}
+                if variant == 'nested_extra': limits['primary']['unexpected'] = True
+                if variant == 'wrong_type': limits['limitId'] = 42
+                if variant == 'snapshot_extra': limits['unexpected'] = True
+                if variant == 'top_extra': metadata['unexpected'] = True
+                if variant == 'request':
+                    emit({'id': 29, 'method': 'account/rateLimits/updated', 'params': metadata})
+                else:
+                    emit({'method': 'account/rateLimits/updated', 'params': metadata,
+                          'emittedAtMs': 1796843047558})
+                if variant == 'failed_turn':
+                    final = turn('failed')
+                    final['error'] = {'message': 'Synthetic failure', 'additionalDetails': None, 'codexErrorInfo': None}
             note('turn/completed', {'threadId': bound, 'turn': final})
         elif method == 'turn/interrupt':
             assert params == {'threadId': thread_id, 'turnId': 'turn-exact'}
