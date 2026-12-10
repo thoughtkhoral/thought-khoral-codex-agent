@@ -80,6 +80,7 @@ pub struct AppServer {
     receiver: mpsc::Receiver<Result<Value, RuntimeError>>,
     readers: Vec<JoinHandle<()>>,
     pending: VecDeque<Value>,
+    acknowledged_prior_turn: Option<String>,
     next_id: u64,
     used: bool,
     closed: bool,
@@ -231,6 +232,7 @@ impl AppServer {
             receiver,
             readers: vec![reader, stderr_reader],
             pending: VecDeque::new(),
+            acknowledged_prior_turn: None,
             next_id: 1,
             used: false,
             closed: false,
@@ -301,6 +303,10 @@ impl AppServer {
             return Ok(result);
         }
     }
+    pub(crate) fn set_acknowledged_prior_turn(&mut self, turn: Option<String>) {
+        self.acknowledged_prior_turn = turn;
+    }
+
     pub async fn execute<F, Fut>(
         &mut self,
         request: RuntimeRequest,
@@ -464,6 +470,9 @@ impl AppServer {
         if response["turn"]["status"] != "inProgress" {
             return Err(RuntimeError::ExecutionFailed);
         }
+        if self.acknowledged_prior_turn.as_deref() == Some(turn.as_str()) {
+            return Err(RuntimeError::ContextMismatch);
+        }
         self.turn = Some(turn.clone());
         turn_bound(thread.clone(), turn.clone()).await?;
         let mut usage = UsageTracker::new(
@@ -475,7 +484,9 @@ impl AppServer {
         let mut final_messages = vec![];
         let mut fallback = None;
         loop {
-            let event = if let Some(event) = self.pending.pop_front() {
+            let queued = self.pending.pop_front();
+            let before_turn_response = queued.is_some();
+            let event = if let Some(event) = queued {
                 event
             } else {
                 self.next().await?
@@ -501,6 +512,17 @@ impl AppServer {
                 .as_str()
                 .or_else(|| params["turn"]["id"].as_str());
             if event_turn.is_some_and(|id| id != turn) {
+                // After resume, Codex can queue usage for the acknowledged
+                // prior turn before returning the new turn/start response.
+                if before_turn_response
+                    && request.thread_id.is_some()
+                    && method == "thread/tokenUsage/updated"
+                    && event_thread == Some(thread.as_str())
+                    && event_turn == self.acknowledged_prior_turn.as_deref()
+                {
+                    validate_native("ThreadTokenUsageUpdatedNotification", params)?;
+                    continue;
+                }
                 return Err(RuntimeError::ContextMismatch);
             }
             match method {

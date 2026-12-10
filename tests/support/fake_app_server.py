@@ -27,7 +27,7 @@ def note(method, params):
     emit({'method': method, 'params': params})
 
 def turn(status='inProgress', items=None):
-    return {'id': 'turn-exact', 'items': items or [], 'status': status, 'error': None}
+    return {'id': native_turn_id, 'items': items or [], 'status': status, 'error': None}
 
 def model(id='model-a', name='gpt-6.1-sol'):
     return {'id': id, 'model': name, 'displayName': 'Synthetic model', 'description': 'Synthetic catalog', 'hidden': False, 'isDefault': True, 'defaultReasoningEffort': 'medium', 'supportedReasoningEfforts': [{'reasoningEffort': 'medium', 'description': 'Synthetic medium'}, {'reasoningEffort': 'high', 'description': 'Synthetic high'}]}
@@ -85,6 +85,8 @@ def startup_notifications():
     emit(remote)
 
 initialized = False
+native_turn_id = 'turn-exact'
+resume_usage = None
 thread_id = 'thread-exact'
 for line in sys.stdin:
     request = json.loads(line)
@@ -127,6 +129,10 @@ for line in sys.stdin:
                     continue
             if method == 'thread/resume':
                 thread_id = params['threadId']
+                if args.scenario.startswith('resume_usage:'):
+                    resume_usage = args.scenario.split(':')[1]
+                if resume_usage != 'reused_turn':
+                    native_turn_id = f'turn-resumed-{os.getpid()}'
             thread = {'id': thread_id, 'cliVersion': '0.160.0', 'createdAt': 1, 'updatedAt': 1, 'cwd': params['cwd'], 'ephemeral': False, 'modelProvider': 'openai', 'preview': '', 'projectId': None, 'sessionId': 'synthetic-session', 'source': 'appServer', 'status': {'type': 'idle'}, 'turns': []}
             response(request, {'thread': thread, 'model': params['model'], 'reasoningEffort': None if args.scenario == 'null_effort' else params['config']['model_reasoning_effort'], 'modelProvider': 'openai', 'approvalPolicy': 'never', 'approvalsReviewer': 'user', 'cwd': params['cwd'], 'sandbox': {'type': 'readOnly', 'networkAccess': False}})
         elif method == 'turn/start':
@@ -150,7 +156,25 @@ for line in sys.stdin:
             if args.scenario == 'provider_denied':
                 emit({'id':request['id'],'error':{'code':-32000,'message':'synthetic provider denial'}})
                 continue
+            if resume_usage:
+                breakdown = {'totalTokens': 90, 'inputTokens': 80, 'outputTokens': 10,
+                             'cachedInputTokens': 0, 'reasoningOutputTokens': 0}
+                previous_usage = {
+                    'threadId': 'wrong-thread' if resume_usage == 'wrong_thread' else thread_id,
+                    'turnId': 'wrong-turn' if resume_usage == 'wrong_turn' else 'turn-exact',
+                    'tokenUsage': {'last': breakdown, 'total': breakdown, 'modelContextWindow': 100},
+                }
+                if resume_usage == 'malformed':
+                    previous_usage['tokenUsage'] = {}
+                if resume_usage == 'old_reply':
+                    note('item/completed', {'threadId': thread_id, 'turnId': 'turn-exact',
+                                           'item': {'id': 'prior-answer', 'type': 'agentMessage',
+                                                    'text': 'The previous answer.'}})
+                elif resume_usage != 'late':
+                    note('thread/tokenUsage/updated', previous_usage)
             response(request, {'turn': turn()})
+            if resume_usage == 'late':
+                note('thread/tokenUsage/updated', previous_usage)
             if args.scenario.startswith('turn_startup:'):
                 startup_notifications()
             if args.scenario in ('hang', 'ignore_interrupt', 'descendant'):
@@ -174,13 +198,13 @@ for line in sys.stdin:
                 sys.stderr.flush()
                 continue
             if args.scenario == 'tool_request':
-                emit({'id': 'tool-1', 'method': 'item/tool/call', 'params': {'threadId': thread_id, 'turnId': 'turn-exact'}})
+                emit({'id': 'tool-1', 'method': 'item/tool/call', 'params': {'threadId': thread_id, 'turnId': native_turn_id}})
                 continue
             if args.scenario == 'approval':
-                emit({'id': 'approval-1', 'method': 'item/commandExecution/requestApproval', 'params': {'threadId': thread_id, 'turnId': 'turn-exact'}})
+                emit({'id': 'approval-1', 'method': 'item/commandExecution/requestApproval', 'params': {'threadId': thread_id, 'turnId': native_turn_id}})
                 continue
             bound = 'wrong-thread' if args.scenario == 'wrong_thread' else thread_id
-            notify = {'threadId': bound, 'turnId': 'wrong-turn' if args.scenario == 'wrong_turn' else 'turn-exact'}
+            notify = {'threadId': bound, 'turnId': 'wrong-turn' if args.scenario == 'wrong_turn' else native_turn_id}
             note('item/completed', {**notify, 'item': {'id': 'commentary-1', 'type': 'agentMessage', 'phase': 'commentary', 'text': 'Working privately'}})
             if args.scenario == 'delta_only':
                 note('item/agentMessage/delta', {**notify, 'itemId': 'unfinished', 'delta': 'Not final'})
@@ -201,7 +225,7 @@ for line in sys.stdin:
                 if args.scenario == 'settings_switch':
                     note('thread/settings/updated', {'threadId': thread_id, 'threadSettings': {'model': 'gpt-6-sol', 'modelProvider': 'openai', 'effort': 'medium', 'approvalPolicy': 'never', 'approvalsReviewer': 'user', 'cwd': params['cwd'], 'sandboxPolicy': {'type': 'readOnly', 'networkAccess': False}, 'collaborationMode': {'mode': 'default', 'settings': {'model': 'gpt-6-sol', 'reasoning_effort': 'medium', 'developer_instructions': None}}}})
                 if args.scenario in ('reroute', 'wrong_reroute', 'unknown_reroute'):
-                    note('model/rerouted', {**notify, 'turnId': 'wrong-turn' if args.scenario == 'wrong_reroute' else 'turn-exact', 'fromModel': 'gpt-6.1-sol', 'toModel': 'unknown-unreviewed-model' if args.scenario == 'unknown_reroute' else 'gpt-6.1-sol', 'reason': 'highRiskCyberActivity'})
+                    note('model/rerouted', {**notify, 'turnId': 'wrong-turn' if args.scenario == 'wrong_reroute' else native_turn_id, 'fromModel': 'gpt-6.1-sol', 'toModel': 'unknown-unreviewed-model' if args.scenario == 'unknown_reroute' else 'gpt-6.1-sol', 'reason': 'highRiskCyberActivity'})
                 if args.scenario == 'compaction':
                     note('thread/compacted', notify)
             if args.scenario == 'noise':
@@ -242,7 +266,7 @@ for line in sys.stdin:
                     final['error'] = {'message': 'Synthetic failure', 'additionalDetails': None, 'codexErrorInfo': None}
             note('turn/completed', {'threadId': bound, 'turn': final})
         elif method == 'turn/interrupt':
-            assert params == {'threadId': thread_id, 'turnId': 'turn-exact'}
+            assert params == {'threadId': thread_id, 'turnId': native_turn_id}
             if args.scenario != 'ignore_interrupt':
                 response(request, {})
                 note('turn/completed', {'threadId': thread_id, 'turn': turn('interrupted')})

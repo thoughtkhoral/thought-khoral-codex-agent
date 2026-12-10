@@ -165,6 +165,48 @@ async fn restart_continues_only_after_durable_ack_and_exact_native_binding() {
     );
 }
 #[tokio::test]
+async fn restart_discards_only_queued_usage_from_the_acknowledged_prior_turn() {
+    for variant in [
+        "valid",
+        "malformed",
+        "wrong_thread",
+        "wrong_turn",
+        "late",
+        "old_reply",
+        "reused_turn",
+    ] {
+        let mut f = worker_fixture(&format!("resume_usage:{variant}"));
+        f.config.arguments.push("--persistent".into());
+        let db = f.directory.path().join("receipts.sqlite");
+        let packet = request().packet;
+        let worker = Worker::open(f.config.clone(), &db).await.unwrap();
+        let baseline = worker.execute(packet.clone()).await.unwrap();
+        let ack = acknowledgement(&packet, &baseline);
+        let next = continuation(&packet, &ack);
+        worker
+            .acknowledge(packet["taskId"].as_str().unwrap(), ack)
+            .await
+            .unwrap();
+        drop(worker);
+        let worker = Worker::open(f.config.clone(), &db).await.unwrap();
+        let outcome = worker.execute(next).await;
+        match variant {
+            "valid" => {
+                let reply = outcome.unwrap();
+                assert_eq!(reply["assistantText"], "Maya proposed green.");
+                assert_eq!(reply["usage"], baseline["usage"]);
+            }
+            "malformed" => assert_eq!(outcome.unwrap_err(), WorkerError::RuntimeUnavailable),
+            _ => assert_eq!(
+                outcome.unwrap_err(),
+                WorkerError::ContextMismatch,
+                "{variant}"
+            ),
+        }
+    }
+}
+
+#[tokio::test]
 async fn missing_native_history_never_falls_back_to_a_new_thread() {
     let mut f = worker_fixture("success");
     f.config.arguments.push("--persistent".into());

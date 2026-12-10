@@ -126,6 +126,14 @@ impl ReceiptStore {
         Ok(())
     }
     pub async fn reserve(&self, p: &Value) -> Result<Option<String>, WorkerError> {
+        self.reserve_with_prior_turn(p)
+            .await
+            .map(|(thread, _)| thread)
+    }
+    pub(crate) async fn reserve_with_prior_turn(
+        &self,
+        p: &Value,
+    ) -> Result<(Option<String>, Option<String>), WorkerError> {
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query("SELECT * FROM conversations WHERE room_id=? AND agent_id=?")
             .bind(p["roomId"].as_str().unwrap())
@@ -135,6 +143,7 @@ impl ReceiptStore {
         let new = p["conversation"]["mode"] == "new";
         let mut thread = None;
         let mut prior_ready = false;
+        let mut prior_turn = None;
         if let Some(row) = &row {
             let state = get(row, "state")?;
             if matches!(state.as_str(), "reserved" | "running") {
@@ -224,7 +233,7 @@ impl ReceiptStore {
             .map(|e| e["eventId"].clone())
             .collect();
         if !new {
-            let old_receipts = sqlx::query("SELECT source_ids,ack,thread_id FROM receipts WHERE conversation_id=? AND generation=? AND phase='completed'")
+            let old_receipts = sqlx::query("SELECT source_ids,ack,thread_id,turn_id,end_revision FROM receipts WHERE conversation_id=? AND generation=? AND phase='completed'")
                 .bind(p["conversation"]["id"].as_str().unwrap())
                 .bind(p["conversation"]["generation"].as_i64().unwrap())
                 .fetch_all(&mut *tx).await?;
@@ -233,6 +242,19 @@ impl ReceiptStore {
                     if let Some(ack) = old.try_get::<Option<String>, _>("ack")? {
                         let ack: Value = serde_json::from_str(&ack)
                             .map_err(|_| WorkerError::RuntimeUnavailable)?;
+                        // The previous native turn must come from the same
+                        // thread and the receipt acknowledged at the delta base.
+                        let stored_turn: Option<String> = old.try_get("turn_id")?;
+                        if old.try_get::<i64, _>("end_revision")?
+                            == p["context"]["baseRevision"].as_i64().unwrap()
+                            && ack["consumedRevision"] == p["context"]["baseRevision"]
+                            && stored_turn.is_some()
+                        {
+                            if prior_turn.is_some() {
+                                return Err(WorkerError::ContextMismatch);
+                            }
+                            prior_turn = stored_turn;
+                        }
                         if ids.contains(&ack["replyEventId"]) {
                             return Err(WorkerError::ContextMismatch);
                         }
@@ -271,7 +293,7 @@ impl ReceiptStore {
         }
         sqlx::query("INSERT INTO receipts(task_id,room_id,agent_id,conversation_id,generation,fingerprint,context_digest,base_revision,end_revision,policy_revision,guidance_revision,source_ids,phase,prior_ready,thread_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'reserved',?,?)").bind(p["taskId"].as_str().unwrap()).bind(p["roomId"].as_str().unwrap()).bind(p["agentId"].as_str().unwrap()).bind(p["conversation"]["id"].as_str().unwrap()).bind(p["conversation"]["generation"].as_i64().unwrap()).bind(fingerprint(p)?).bind(p["context"]["digest"].as_str().unwrap()).bind(p["context"]["baseRevision"].as_i64().unwrap()).bind(p["context"]["revision"].as_i64().unwrap()).bind(p["context"]["policyRevision"].as_str().unwrap()).bind(p["guidanceRevision"].as_str().unwrap()).bind(serde_json::to_string(&ids).unwrap()).bind(prior_ready).bind(&thread).execute(&mut *tx).await?;
         tx.commit().await?;
-        Ok(thread)
+        Ok((thread, prior_turn))
     }
     pub async fn submission_intent(&self, task: &str, thread: &str) -> Result<(), WorkerError> {
         let mut tx = self.pool.begin().await?;

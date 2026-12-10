@@ -963,6 +963,15 @@ metadata must not enter a room reply, effective settings, usage calculations,
 worker receipts, or logs. Do not fetch account data. RPC errors, failed turns,
 and unexpected notifications continue through their existing failure paths.
 
+On continuation, Codex may send a usage notification for the previous turn
+while the worker awaits the new turn's start response. Discard only schema-valid
+`thread/tokenUsage/updated` notifications queued before that response that
+match the resumed thread and the completed receipt acknowledged at the delta
+base revision. Use the locally stored native turn ID from that receipt.
+The discarded event has no effect on the new turn's usage or reply. Foreign
+identities, a reused native turn ID, and previous-turn events received after
+the start response remain errors.
+
 Keep the CLI, fixed catalog/tool controls, no-tools policy, read-only workspace,
 service-owned native home, authentication, credential isolation, model defaults,
 limits, recovery and public APIs unchanged. Do not import host config/sessions.
