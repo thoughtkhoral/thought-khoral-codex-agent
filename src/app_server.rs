@@ -72,6 +72,67 @@ impl Drop for ExecutionGuard {
         }
     }
 }
+const DIAGNOSTIC_METHODS: &[&str] = &[
+    "warning",
+    "configWarning",
+    "remoteControl/status/changed",
+    "error",
+    "thread/started",
+    "thread/status/changed",
+    "thread/settings/updated",
+    "thread/tokenUsage/updated",
+    "thread/compacted",
+    "turn/started",
+    "turn/completed",
+    "turn/plan/updated",
+    "turn/diff/updated",
+    "item/started",
+    "item/completed",
+    "item/agentMessage/delta",
+    "item/reasoning/textDelta",
+    "item/reasoning/summaryTextDelta",
+    "item/reasoning/summaryPartAdded",
+    "model/rerouted",
+    "account/rateLimits/updated",
+    "rawResponseItem/completed",
+];
+
+struct NativeDiagnostic {
+    phase: &'static str,
+    gate: &'static str,
+    method: &'static str,
+}
+
+impl Default for NativeDiagnostic {
+    fn default() -> Self {
+        Self {
+            phase: "initialize",
+            gate: "not_started",
+            method: "none",
+        }
+    }
+}
+
+impl NativeDiagnostic {
+    fn observe(&mut self, event: &Value) {
+        self.method = match event.get("method") {
+            None => "response",
+            Some(method) => DIAGNOSTIC_METHODS
+                .iter()
+                .copied()
+                .find(|known| method.as_str() == Some(*known))
+                .unwrap_or("unknown"),
+        };
+    }
+
+    fn line(&self, error: RuntimeError) -> String {
+        format!(
+            "codex-native-failure phase={} gate={} method={} code={error}",
+            self.phase, self.gate, self.method
+        )
+    }
+}
+
 pub struct AppServer {
     config: Config,
     group: ProcessGroup,
@@ -81,6 +142,7 @@ pub struct AppServer {
     readers: Vec<JoinHandle<()>>,
     pending: VecDeque<Value>,
     acknowledged_prior_turn: Option<String>,
+    diagnostic: NativeDiagnostic,
     next_id: u64,
     used: bool,
     closed: bool,
@@ -233,6 +295,7 @@ impl AppServer {
             readers: vec![reader, stderr_reader],
             pending: VecDeque::new(),
             acknowledged_prior_turn: None,
+            diagnostic: NativeDiagnostic::default(),
             next_id: 1,
             used: false,
             closed: false,
@@ -261,21 +324,31 @@ impl AppServer {
     }
     async fn rpc(
         &mut self,
-        method: &str,
+        method: &'static str,
         params: Value,
         param_schema: &str,
         response_schema: &str,
     ) -> Result<Value, RuntimeError> {
+        self.diagnostic = NativeDiagnostic {
+            phase: method,
+            gate: "request_schema",
+            method: "none",
+        };
         if !param_schema.is_empty() {
             validate_native(param_schema, &params)?;
         }
         let id = self.next_id;
         self.next_id += 1;
+        self.diagnostic.gate = "send";
         self.send(&json!({"id":id,"method":method,"params":params}))
             .await?;
         loop {
+            self.diagnostic.gate = "receive";
             let message = self.next().await?;
+            self.diagnostic.observe(&message);
+            self.diagnostic.gate = "envelope";
             envelope(&message)?;
+            self.diagnostic.gate = "rpc_message";
             if message.get("method").is_some() {
                 if message.get("id").is_some() {
                     return Err(RuntimeError::ExecutionFailed);
@@ -299,6 +372,7 @@ impl AppServer {
                 .get("result")
                 .ok_or(RuntimeError::RuntimeUnavailable)?
                 .clone();
+            self.diagnostic.gate = "response_schema";
             validate_native(response_schema, &result)?;
             return Ok(result);
         }
@@ -364,10 +438,13 @@ impl AppServer {
         let outcome = match result {
             Ok(Ok(outcome)) => Ok(outcome),
             Ok(Err(error)) => {
+                eprintln!("{}", self.diagnostic.line(error));
                 self.close().await?;
                 Err(error)
             }
             Err(_) => {
+                self.diagnostic.gate = "deadline";
+                eprintln!("{}", self.diagnostic.line(RuntimeError::Timeout));
                 self.interrupt().await;
                 self.close().await?;
                 Err(RuntimeError::Timeout)
@@ -480,10 +557,12 @@ impl AppServer {
             turn.clone(),
             p["model"].as_str().unwrap().to_owned(),
         );
+        self.diagnostic.phase = "turn";
         let mut seen = HashSet::new();
         let mut final_messages = vec![];
         let mut fallback = None;
         loop {
+            self.diagnostic.gate = "receive";
             let queued = self.pending.pop_front();
             let before_turn_response = queued.is_some();
             let event = if let Some(event) = queued {
@@ -491,7 +570,10 @@ impl AppServer {
             } else {
                 self.next().await?
             };
+            self.diagnostic.observe(&event);
+            self.diagnostic.gate = "envelope";
             envelope(&event)?;
+            self.diagnostic.gate = "notification_schema";
             if event.get("id").is_some() {
                 return Err(RuntimeError::ExecutionFailed);
             }
@@ -682,7 +764,10 @@ impl AppServer {
                         reply,
                     });
                 }
-                _ => return Err(RuntimeError::RuntimeUnavailable),
+                _ => {
+                    self.diagnostic.gate = "unknown_notification";
+                    return Err(RuntimeError::RuntimeUnavailable);
+                }
             }
         }
     }
@@ -946,5 +1031,26 @@ mod lifecycle_tests {
         server.close().await.unwrap();
         assert!(server.readers.is_empty());
         assert!(server.child.lock().await.try_wait().unwrap().is_some());
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn failure_diagnostics_use_fixed_method_labels() {
+        let mut diagnostic = NativeDiagnostic::default();
+        diagnostic.observe(&json!({
+            "method": "thread/tokenUsage/updated",
+            "params": {"secret": "synthetic-private-body"}
+        }));
+        assert_eq!(diagnostic.method, "thread/tokenUsage/updated");
+        diagnostic.observe(&json!({"method":"synthetic-private-method"}));
+        assert_eq!(diagnostic.method, "unknown");
+        assert_eq!(
+            diagnostic.line(RuntimeError::RuntimeUnavailable),
+            "codex-native-failure phase=initialize gate=not_started method=unknown code=runtime_unavailable"
+        );
     }
 }

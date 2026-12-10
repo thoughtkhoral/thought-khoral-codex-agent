@@ -972,6 +972,13 @@ The discarded event has no effect on the new turn's usage or reply. Foreign
 identities, a reused native turn ID, and previous-turn events received after
 the start response remain errors.
 
+On app-server turn failure, the worker may emit one diagnostic line containing
+fixed labels for the protocol phase, failure checkpoint, last observed method,
+and existing error code. An unrecognized method maps to a fixed label. Never
+include native message bodies, error text, local paths, IDs, or credentials.
+The live supervisor may retain up to eight matching diagnostics from its
+owned worker container in the private attempt directory before cleanup.
+
 Keep the CLI, fixed catalog/tool controls, no-tools policy, read-only workspace,
 service-owned native home, authentication, credential isolation, model defaults,
 limits, recovery and public APIs unchanged. Do not import host config/sessions.
