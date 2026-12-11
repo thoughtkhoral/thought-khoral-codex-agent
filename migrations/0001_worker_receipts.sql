@@ -18,3 +18,4 @@ CREATE TABLE IF NOT EXISTS receipts (
  prior_ready INTEGER NOT NULL, thread_id TEXT, turn_id TEXT, result TEXT, error_code TEXT, ack TEXT
 );
 CREATE INDEX IF NOT EXISTS receipt_generation ON receipts(conversation_id,generation);
+CREATE INDEX IF NOT EXISTS receipt_native_turn ON receipts(thread_id,turn_id);

@@ -115,6 +115,8 @@ static NATIVE: LazyLock<HashMap<&'static str, jsonschema::Validator>> = LazyLock
         "TurnStartResponse",
         "ModelListResponse",
         "ConfigWarningNotification",
+        "WarningNotification",
+        "AccountRateLimitsUpdatedNotification",
         "RemoteControlStatusChangedNotification",
         "ThreadStartedNotification",
         "TurnStartedNotification",
@@ -136,6 +138,19 @@ static NATIVE: LazyLock<HashMap<&'static str, jsonschema::Validator>> = LazyLock
         .filter(|name| schema["definitions"].get(*name).is_some())
         .map(|name| {
             let mut selected = schema.clone();
+            if name == "AccountRateLimitsUpdatedNotification" {
+                // Close only this notification and its object types. The pinned
+                // schema defaults to allowing undeclared properties.
+                for definition in [
+                    name,
+                    "RateLimitSnapshot",
+                    "RateLimitWindow",
+                    "CreditsSnapshot",
+                    "SpendControlLimitSnapshot",
+                ] {
+                    selected["definitions"][definition]["additionalProperties"] = json!(false);
+                }
+            }
             selected["$ref"] = json!(format!("#/definitions/{name}"));
             (
                 name,

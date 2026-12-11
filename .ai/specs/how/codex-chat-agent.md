@@ -949,6 +949,43 @@ unchanged. Unknown notifications, client/tool requests, malformed metadata,
 extra fields, unexpected identities and unsupported controls remain rejected.
 Catalog discovery must not silently queue and ignore unhandled notifications.
 
+During a bound turn, the worker may consume the native `warning` about the
+configured `skip_host_skill_discovery` feature. Require the exact observed
+message naming only that feature and the configured native home's
+`config.toml`, the current thread ID, and exactly the two schema fields
+`message` and `threadId`. This applies also to a notification queued while
+awaiting the turn/start response.
+
+When resuming a thread with a different model, consume the observed native
+model-switch warning as private metadata. Require the same two fields and
+current thread ID, with the exact message naming the confirmed, non-rerouted
+model from the receipt acknowledged at the delta base and the requested native
+model. Resolve both against the admitted catalog. Other thread warnings
+fail closed.
+
+During a bound turn, consume the native `account/rateLimits/updated`
+notification as private informational metadata. Validate the pinned notification,
+snapshot, and nested object schemas with undeclared properties rejected. The
+metadata must not enter a room reply, effective settings, usage calculations,
+worker receipts, or logs. Do not fetch account data. RPC errors, failed turns,
+and unexpected notifications continue through their existing failure paths.
+
+On continuation, Codex may send a usage notification for the previous turn
+while the worker awaits the new turn's start response. Discard only schema-valid
+`thread/tokenUsage/updated` notifications queued before that response that
+match the resumed thread and the completed receipt acknowledged at the delta
+base revision. Use the locally stored native turn ID from that receipt.
+The discarded event has no effect on the new turn's usage or reply. Foreign
+identities, a reused native turn ID, and previous-turn events received after
+the start response remain errors.
+
+On app-server turn failure, the worker may emit one diagnostic line containing
+fixed labels for the protocol phase, failure checkpoint, last observed method,
+and existing error code. An unrecognized method maps to a fixed label. Never
+include native message bodies, error text, local paths, IDs, or credentials.
+The live supervisor may retain up to eight matching diagnostics from its
+owned worker container in the private attempt directory before cleanup.
+
 Keep the CLI, fixed catalog/tool controls, no-tools policy, read-only workspace,
 service-owned native home, authentication, credential isolation, model defaults,
 limits, recovery and public APIs unchanged. Do not import host config/sessions.

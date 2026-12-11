@@ -6,6 +6,7 @@ use crate::{
         RuntimeError, RuntimeOutcome, RuntimeRequest, parse_json, timestamp, validate_native,
         validate_profile, validate_request,
     },
+    receipts::AcknowledgedTurn,
     usage::UsageTracker,
 };
 use chrono::Utc;
@@ -72,6 +73,67 @@ impl Drop for ExecutionGuard {
         }
     }
 }
+const DIAGNOSTIC_METHODS: &[&str] = &[
+    "warning",
+    "configWarning",
+    "remoteControl/status/changed",
+    "error",
+    "thread/started",
+    "thread/status/changed",
+    "thread/settings/updated",
+    "thread/tokenUsage/updated",
+    "thread/compacted",
+    "turn/started",
+    "turn/completed",
+    "turn/plan/updated",
+    "turn/diff/updated",
+    "item/started",
+    "item/completed",
+    "item/agentMessage/delta",
+    "item/reasoning/textDelta",
+    "item/reasoning/summaryTextDelta",
+    "item/reasoning/summaryPartAdded",
+    "model/rerouted",
+    "account/rateLimits/updated",
+    "rawResponseItem/completed",
+];
+
+struct NativeDiagnostic {
+    phase: &'static str,
+    gate: &'static str,
+    method: &'static str,
+}
+
+impl Default for NativeDiagnostic {
+    fn default() -> Self {
+        Self {
+            phase: "initialize",
+            gate: "not_started",
+            method: "none",
+        }
+    }
+}
+
+impl NativeDiagnostic {
+    fn observe(&mut self, event: &Value) {
+        self.method = match event.get("method") {
+            None => "response",
+            Some(method) => DIAGNOSTIC_METHODS
+                .iter()
+                .copied()
+                .find(|known| method.as_str() == Some(*known))
+                .unwrap_or("unknown"),
+        };
+    }
+
+    fn line(&self, error: RuntimeError) -> String {
+        format!(
+            "codex-native-failure phase={} gate={} method={} code={error}",
+            self.phase, self.gate, self.method
+        )
+    }
+}
+
 pub struct AppServer {
     config: Config,
     group: ProcessGroup,
@@ -80,6 +142,8 @@ pub struct AppServer {
     receiver: mpsc::Receiver<Result<Value, RuntimeError>>,
     readers: Vec<JoinHandle<()>>,
     pending: VecDeque<Value>,
+    acknowledged_prior_turn: Option<AcknowledgedTurn>,
+    diagnostic: NativeDiagnostic,
     next_id: u64,
     used: bool,
     closed: bool,
@@ -231,6 +295,8 @@ impl AppServer {
             receiver,
             readers: vec![reader, stderr_reader],
             pending: VecDeque::new(),
+            acknowledged_prior_turn: None,
+            diagnostic: NativeDiagnostic::default(),
             next_id: 1,
             used: false,
             closed: false,
@@ -259,21 +325,31 @@ impl AppServer {
     }
     async fn rpc(
         &mut self,
-        method: &str,
+        method: &'static str,
         params: Value,
         param_schema: &str,
         response_schema: &str,
     ) -> Result<Value, RuntimeError> {
+        self.diagnostic = NativeDiagnostic {
+            phase: method,
+            gate: "request_schema",
+            method: "none",
+        };
         if !param_schema.is_empty() {
             validate_native(param_schema, &params)?;
         }
         let id = self.next_id;
         self.next_id += 1;
+        self.diagnostic.gate = "send";
         self.send(&json!({"id":id,"method":method,"params":params}))
             .await?;
         loop {
+            self.diagnostic.gate = "receive";
             let message = self.next().await?;
+            self.diagnostic.observe(&message);
+            self.diagnostic.gate = "envelope";
             envelope(&message)?;
+            self.diagnostic.gate = "rpc_message";
             if message.get("method").is_some() {
                 if message.get("id").is_some() {
                     return Err(RuntimeError::ExecutionFailed);
@@ -297,10 +373,15 @@ impl AppServer {
                 .get("result")
                 .ok_or(RuntimeError::RuntimeUnavailable)?
                 .clone();
+            self.diagnostic.gate = "response_schema";
             validate_native(response_schema, &result)?;
             return Ok(result);
         }
     }
+    pub(crate) fn set_acknowledged_prior_turn(&mut self, turn: Option<AcknowledgedTurn>) {
+        self.acknowledged_prior_turn = turn;
+    }
+
     pub async fn execute<F, Fut>(
         &mut self,
         request: RuntimeRequest,
@@ -358,10 +439,13 @@ impl AppServer {
         let outcome = match result {
             Ok(Ok(outcome)) => Ok(outcome),
             Ok(Err(error)) => {
+                eprintln!("{}", self.diagnostic.line(error));
                 self.close().await?;
                 Err(error)
             }
             Err(_) => {
+                self.diagnostic.gate = "deadline";
+                eprintln!("{}", self.diagnostic.line(RuntimeError::Timeout));
                 self.interrupt().await;
                 self.close().await?;
                 Err(RuntimeError::Timeout)
@@ -396,6 +480,18 @@ impl AppServer {
                 .ok_or(RuntimeError::InvalidTaskInput)?,
         )?;
         crate::tool_policy::validate_selection(&selected.model, Some(&selected.effort))?;
+        let model_switch_warning = self
+            .acknowledged_prior_turn
+            .as_ref()
+            .and_then(|prior| catalog.native_model(prior.model.as_deref()?))
+            .filter(|previous| request.thread_id.is_some() && *previous != selected.model)
+            .map(|previous| {
+                format!(
+                    "This session was recorded with model `{previous}` but is resuming with `{}`. \
+                     Consider switching back to `{previous}` as it may affect Codex performance.",
+                    selected.model
+                )
+            });
         let mut config = tool_overrides();
         config["model_catalog_json"] = json!(self.config.tool_catalog);
         config["model_reasoning_effort"] = json!(selected.effort);
@@ -464,23 +560,30 @@ impl AppServer {
         if response["turn"]["status"] != "inProgress" {
             return Err(RuntimeError::ExecutionFailed);
         }
-        self.turn = Some(turn.clone());
         turn_bound(thread.clone(), turn.clone()).await?;
+        self.turn = Some(turn.clone());
         let mut usage = UsageTracker::new(
             thread.clone(),
             turn.clone(),
             p["model"].as_str().unwrap().to_owned(),
         );
+        self.diagnostic.phase = "turn";
         let mut seen = HashSet::new();
         let mut final_messages = vec![];
         let mut fallback = None;
         loop {
-            let event = if let Some(event) = self.pending.pop_front() {
+            self.diagnostic.gate = "receive";
+            let queued = self.pending.pop_front();
+            let before_turn_response = queued.is_some();
+            let event = if let Some(event) = queued {
                 event
             } else {
                 self.next().await?
             };
+            self.diagnostic.observe(&event);
+            self.diagnostic.gate = "envelope";
             envelope(&event)?;
+            self.diagnostic.gate = "notification_schema";
             if event.get("id").is_some() {
                 return Err(RuntimeError::ExecutionFailed);
             }
@@ -501,9 +604,45 @@ impl AppServer {
                 .as_str()
                 .or_else(|| params["turn"]["id"].as_str());
             if event_turn.is_some_and(|id| id != turn) {
+                // After resume, Codex can queue usage for the acknowledged
+                // prior turn before returning the new turn/start response.
+                if before_turn_response
+                    && request.thread_id.is_some()
+                    && method == "thread/tokenUsage/updated"
+                    && event_thread == Some(thread.as_str())
+                    && event_turn
+                        == self
+                            .acknowledged_prior_turn
+                            .as_ref()
+                            .map(|prior| prior.id.as_str())
+                {
+                    validate_native("ThreadTokenUsageUpdatedNotification", params)?;
+                    continue;
+                }
                 return Err(RuntimeError::ContextMismatch);
             }
             match method {
+                "warning" => {
+                    validate_native("WarningNotification", params)?;
+                    let expected = format!(
+                        concat!(
+                            "Under-development features enabled: skip_host_skill_discovery. ",
+                            "Under-development features are incomplete and may behave unpredictably. ",
+                            "To suppress this warning, set `suppress_unstable_features_warning = true` in {}."
+                        ),
+                        self.config.native_home.join("config.toml").display()
+                    );
+                    let reviewed_warning = params["message"] == expected
+                        || model_switch_warning
+                            .as_ref()
+                            .is_some_and(|expected| params["message"] == expected.as_str());
+                    if params["threadId"].as_str() != Some(thread.as_str())
+                        || !reviewed_warning
+                        || params.as_object().is_none_or(|fields| fields.len() != 2)
+                    {
+                        return Err(RuntimeError::RuntimeUnavailable);
+                    }
+                }
                 "thread/started" => validate_native("ThreadStartedNotification", params)?,
                 "turn/started" => validate_native("TurnStartedNotification", params)?,
                 "item/started" => {
@@ -603,6 +742,9 @@ impl AppServer {
                     settings["reroutedModel"] = json!(model);
                     usage.reset(model.to_owned());
                 }
+                "account/rateLimits/updated" => {
+                    validate_native("AccountRateLimitsUpdatedNotification", params)?;
+                }
                 "thread/tokenUsage/updated" => {
                     validate_native("ThreadTokenUsageUpdatedNotification", params)?;
                     usage.report(params, Utc::now());
@@ -640,7 +782,10 @@ impl AppServer {
                         reply,
                     });
                 }
-                _ => return Err(RuntimeError::RuntimeUnavailable),
+                _ => {
+                    self.diagnostic.gate = "unknown_notification";
+                    return Err(RuntimeError::RuntimeUnavailable);
+                }
             }
         }
     }
@@ -904,5 +1049,26 @@ mod lifecycle_tests {
         server.close().await.unwrap();
         assert!(server.readers.is_empty());
         assert!(server.child.lock().await.try_wait().unwrap().is_some());
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn failure_diagnostics_use_fixed_method_labels() {
+        let mut diagnostic = NativeDiagnostic::default();
+        diagnostic.observe(&json!({
+            "method": "thread/tokenUsage/updated",
+            "params": {"secret": "synthetic-private-body"}
+        }));
+        assert_eq!(diagnostic.method, "thread/tokenUsage/updated");
+        diagnostic.observe(&json!({"method":"synthetic-private-method"}));
+        assert_eq!(diagnostic.method, "unknown");
+        assert_eq!(
+            diagnostic.line(RuntimeError::RuntimeUnavailable),
+            "codex-native-failure phase=initialize gate=not_started method=unknown code=runtime_unavailable"
+        );
     }
 }

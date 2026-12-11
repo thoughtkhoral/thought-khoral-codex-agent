@@ -20,6 +20,12 @@ pub struct ReceiptStore {
     pool: SqlitePool,
     _owner: Arc<File>,
 }
+
+pub(crate) struct AcknowledgedTurn {
+    pub id: String,
+    pub model: Option<String>,
+}
+
 fn get(row: &sqlx::sqlite::SqliteRow, name: &str) -> Result<String, WorkerError> {
     Ok(row.try_get(name)?)
 }
@@ -126,6 +132,14 @@ impl ReceiptStore {
         Ok(())
     }
     pub async fn reserve(&self, p: &Value) -> Result<Option<String>, WorkerError> {
+        self.reserve_with_prior_turn(p)
+            .await
+            .map(|(thread, _)| thread)
+    }
+    pub(crate) async fn reserve_with_prior_turn(
+        &self,
+        p: &Value,
+    ) -> Result<(Option<String>, Option<AcknowledgedTurn>), WorkerError> {
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query("SELECT * FROM conversations WHERE room_id=? AND agent_id=?")
             .bind(p["roomId"].as_str().unwrap())
@@ -135,6 +149,7 @@ impl ReceiptStore {
         let new = p["conversation"]["mode"] == "new";
         let mut thread = None;
         let mut prior_ready = false;
+        let mut prior_turn = None;
         if let Some(row) = &row {
             let state = get(row, "state")?;
             if matches!(state.as_str(), "reserved" | "running") {
@@ -194,11 +209,13 @@ impl ReceiptStore {
         // Every substitution must be an acknowledged reply in this exact native thread.
         let mut prior = p["context"]["baseRevision"].as_u64().unwrap();
         for binding in p["context"]["nativeReplyBindings"].as_array().unwrap() {
-            let receipt = sqlx::query("SELECT * FROM receipts WHERE task_id=?")
-                .bind(binding["sourceTaskId"].as_str().unwrap())
-                .fetch_optional(&mut *tx)
-                .await?
-                .ok_or(WorkerError::ContextMismatch)?;
+            let receipt = sqlx::query(
+                "SELECT phase,conversation_id,generation,thread_id,ack FROM receipts WHERE task_id=?",
+            )
+            .bind(binding["sourceTaskId"].as_str().unwrap())
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(WorkerError::ContextMismatch)?;
             let ack: Value = serde_json::from_str(
                 &get(&receipt, "ack").map_err(|_| WorkerError::ContextMismatch)?,
             )
@@ -224,15 +241,27 @@ impl ReceiptStore {
             .map(|e| e["eventId"].clone())
             .collect();
         if !new {
-            let old_receipts = sqlx::query("SELECT source_ids,ack,thread_id FROM receipts WHERE conversation_id=? AND generation=? AND phase='completed'")
+            let old_receipts = sqlx::query("SELECT task_id,source_ids,ack,thread_id,turn_id,end_revision FROM receipts WHERE conversation_id=? AND generation=? AND phase='completed'")
                 .bind(p["conversation"]["id"].as_str().unwrap())
                 .bind(p["conversation"]["generation"].as_i64().unwrap())
                 .fetch_all(&mut *tx).await?;
+            let mut prior_binding = None;
             for old in old_receipts {
                 if old.try_get::<Option<String>, _>("thread_id")? == thread {
                     if let Some(ack) = old.try_get::<Option<String>, _>("ack")? {
                         let ack: Value = serde_json::from_str(&ack)
                             .map_err(|_| WorkerError::RuntimeUnavailable)?;
+                        // The previous native turn must come from the same
+                        // thread and the receipt acknowledged at the delta base.
+                        let matches_base = old.try_get::<i64, _>("end_revision")?
+                            == p["context"]["baseRevision"].as_i64().unwrap()
+                            && ack["consumedRevision"] == p["context"]["baseRevision"];
+                        let stored_turn: Option<String> = old.try_get("turn_id")?;
+                        if let (true, Some(id)) = (matches_base, stored_turn) {
+                            if prior_binding.replace((get(&old, "task_id")?, id)).is_some() {
+                                return Err(WorkerError::ContextMismatch);
+                            }
+                        }
                         if ids.contains(&ack["replyEventId"]) {
                             return Err(WorkerError::ContextMismatch);
                         }
@@ -260,6 +289,28 @@ impl ReceiptStore {
                     return Err(WorkerError::ContextMismatch);
                 }
             }
+            if let Some((task, id)) = prior_binding {
+                let result: Option<String> =
+                    sqlx::query_scalar("SELECT result FROM receipts WHERE task_id=?")
+                        .bind(task)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                let result = result
+                    .as_deref()
+                    .map(serde_json::from_str::<Value>)
+                    .transpose()
+                    .map_err(|_| WorkerError::RuntimeUnavailable)?
+                    .unwrap_or(Value::Null);
+                let effective = &result["effectiveSettings"];
+                let model = if effective["confirmation"] == "confirmed"
+                    && effective["reroutedModel"].is_null()
+                {
+                    effective["model"].as_str().map(str::to_owned)
+                } else {
+                    None
+                };
+                prior_turn = Some(AcknowledgedTurn { id, model });
+            }
         }
         if new {
             sqlx::query("INSERT INTO conversations(room_id,agent_id,conversation_id,generation,policy_revision,guidance_revision,state) VALUES(?,?,?,?,?,?,'reserved') ON CONFLICT(room_id,agent_id) DO UPDATE SET conversation_id=excluded.conversation_id,generation=excluded.generation,policy_revision=excluded.policy_revision,guidance_revision=excluded.guidance_revision,state='reserved',invalidated=0,thread_id=NULL,consumed_revision=0").bind(p["roomId"].as_str().unwrap()).bind(p["agentId"].as_str().unwrap()).bind(p["conversation"]["id"].as_str().unwrap()).bind(p["conversation"]["generation"].as_i64().unwrap()).bind(p["context"]["policyRevision"].as_str().unwrap()).bind(p["guidanceRevision"].as_str().unwrap()).execute(&mut *tx).await?;
@@ -271,7 +322,7 @@ impl ReceiptStore {
         }
         sqlx::query("INSERT INTO receipts(task_id,room_id,agent_id,conversation_id,generation,fingerprint,context_digest,base_revision,end_revision,policy_revision,guidance_revision,source_ids,phase,prior_ready,thread_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'reserved',?,?)").bind(p["taskId"].as_str().unwrap()).bind(p["roomId"].as_str().unwrap()).bind(p["agentId"].as_str().unwrap()).bind(p["conversation"]["id"].as_str().unwrap()).bind(p["conversation"]["generation"].as_i64().unwrap()).bind(fingerprint(p)?).bind(p["context"]["digest"].as_str().unwrap()).bind(p["context"]["baseRevision"].as_i64().unwrap()).bind(p["context"]["revision"].as_i64().unwrap()).bind(p["context"]["policyRevision"].as_str().unwrap()).bind(p["guidanceRevision"].as_str().unwrap()).bind(serde_json::to_string(&ids).unwrap()).bind(prior_ready).bind(&thread).execute(&mut *tx).await?;
         tx.commit().await?;
-        Ok(thread)
+        Ok((thread, prior_turn))
     }
     pub async fn submission_intent(&self, task: &str, thread: &str) -> Result<(), WorkerError> {
         let mut tx = self.pool.begin().await?;
@@ -291,7 +342,28 @@ impl ReceiptStore {
         Ok(())
     }
     pub async fn bind_turn(&self, task: &str, thread: &str, turn: &str) -> Result<(), WorkerError> {
-        if sqlx::query("UPDATE receipts SET turn_id=? WHERE task_id=? AND phase='running' AND thread_id=? AND turn_id IS NULL").bind(turn).bind(task).bind(thread).execute(&self.pool).await?.rows_affected()!=1{return Err(WorkerError::ConversationInterrupted)}
+        // Hold the writer lock across the history check and binding, even across room scopes.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let already_bound: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM receipts AS previous WHERE previous.thread_id=? AND previous.turn_id=?)
+             FROM receipts WHERE task_id=? AND phase='running' AND thread_id=? AND turn_id IS NULL",
+        )
+        .bind(thread)
+        .bind(turn)
+        .bind(task)
+        .bind(thread)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(WorkerError::ConversationInterrupted)?;
+        if already_bound {
+            return Err(WorkerError::ContextMismatch);
+        }
+        sqlx::query("UPDATE receipts SET turn_id=? WHERE task_id=?")
+            .bind(turn)
+            .bind(task)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(())
     }
     pub async fn complete(

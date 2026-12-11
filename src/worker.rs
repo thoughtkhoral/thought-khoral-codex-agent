@@ -3,7 +3,7 @@ use crate::{
     app_server::AppServer,
     config::Config,
     protocol::{RuntimeError, RuntimeRequest, validate_request},
-    receipts::ReceiptStore,
+    receipts::{AcknowledgedTurn, ReceiptStore},
 };
 use serde_json::Value;
 use std::{
@@ -182,7 +182,7 @@ impl Worker {
             .clone()
             .try_acquire_owned()
             .map_err(|_| WorkerError::ConversationBusy)?;
-        let thread = self.inner.store.reserve(&packet).await?;
+        let (thread, prior_turn) = self.inner.store.reserve_with_prior_turn(&packet).await?;
         let task = packet["taskId"].as_str().unwrap().to_owned();
         let token = self.inner.shutdown.child_token();
         let terminal = Arc::new(AsyncMutex::new(()));
@@ -202,7 +202,9 @@ impl Worker {
                 worker: worker.clone(),
                 task: task.clone(),
             };
-            let result = worker.run(packet, thread, token, terminal).await;
+            let result = worker
+                .run(packet, thread, prior_turn, token, terminal)
+                .await;
             match result {
                 Err(error) => worker.inner.store.fail(&task, error).await.and(Err(error)),
                 Ok(value) => Ok(value),
@@ -214,10 +216,12 @@ impl Worker {
         &self,
         packet: Value,
         thread_id: Option<String>,
+        prior_turn: Option<AcknowledgedTurn>,
         token: CancellationToken,
         terminal: Arc<AsyncMutex<()>>,
     ) -> Result<Value, WorkerError> {
         let mut server = AppServer::spawn(self.inner.config.clone()).await?;
+        server.set_acknowledged_prior_turn(prior_turn);
         let task = packet["taskId"].as_str().unwrap().to_owned();
         let store = self.inner.store.clone();
         let turn_store = store.clone();
