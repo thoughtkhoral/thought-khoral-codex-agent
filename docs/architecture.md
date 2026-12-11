@@ -15,14 +15,15 @@ refresh adds no activation, publication or runtime acceptance.
 **Approved milestone-one design; experimental provider-free agent/worker and reviewed room-integration POC commits are pushed to owning GitHub `main` branches.**
 The reviewed integration was pushed on 2026-10-07. Exact commits and
 provider-free evidence are recorded in the coordinated plan. The v1.1 contract
-is now published; released consumers/profile are verified locally. Packaged-stack and separately authorized live checks
-remain pending. This is not a production-readiness claim. This document derives
-from the local specifications and records the separate integration/release gates.
+is published, and its released consumers and profile are integrated. The
+provider-isolated v3 browser retry passed with two fixture humans and zero Codex
+turns. Live turns and aggregate Task 9 acceptance remain open.
+[Current implementation status](project-status.md)
 
 The later approved [native Linux acceptance](../.ai/specs/how/linux-worker-acceptance.md)
 records successful AMD64/ARM64 runtime tests on Rust 1.85.0/1.93.1 and exact
-package-policy recaptures at the final lock. It closes worker portability gates;
-full Codex room-stack, rendered-browser, provider and production gates remain open.
+package-policy recaptures at the final lock. That evidence covers the native
+worker. The workspace tracks browser, live and production evidence separately.
 
 ## Responsibilities
 

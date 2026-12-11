@@ -1,5 +1,13 @@
 # ThoughtKhoral Codex agent
 
+## Implementation status
+
+The published worker compatibility source is `423d4e8`. The workspace
+provider-isolated v3 browser retry passed with two fixture humans, zero Codex
+turns and verified base recovery. The live-turn matrix and aggregate Task 9
+review remain open.
+[Project specifications](.ai/specs/README.md#current-applicability) · [Documentation index](docs/README.md)
+
 [Project documentation](docs/README.md) · [Documentation requirements](.ai/specs/what/public-documentation.md)
 
 ## Current workspace context — 2026-11-20

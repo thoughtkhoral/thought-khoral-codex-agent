@@ -1,5 +1,13 @@
 # ThoughtKhoral Codex agent specifications
 
+## Current applicability
+
+The published worker compatibility source is `423d4e8`. The workspace
+provider-isolated browser retry passed four checks with two fixture humans,
+zero Codex turns and verified base recovery. Live Codex acceptance remains
+open.
+[Workspace source and acceptance map](https://github.com/thoughtkhoral/thought-khoral/blob/main/.ai/specs/how/workspace-state.md)
+
 ## Local Task 9 runtime compatibility correction — 2026-11-23
 
 The approved [runtime How](how/codex-chat-agent.md#approved-task-9-native-startup-compatibility--2026-11-23)

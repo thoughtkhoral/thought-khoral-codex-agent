@@ -27,6 +27,10 @@ apply. Documentation cannot approve implementation, publication or activation.
 
 ## Acceptance criteria
 
+- Report the published worker source and attribute provider-isolated
+  browser evidence to the workspace stack. Keep the no-turn browser
+  checkpoint distinct from the live Codex matrix and the separate Pi
+  acceptance track.
 - Update applicable documentation specs and accepted evidence first, then
   maintain these authored Markdown pages. CI validates; it does not generate
   prose or rewrite specifications.
