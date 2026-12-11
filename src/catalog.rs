@@ -112,6 +112,11 @@ impl Catalog {
                 .clone(),
         })
     }
+
+    pub(crate) fn native_model(&self, id: &str) -> Option<&str> {
+        self.models.get(id).map(|model| model.native.as_str())
+    }
+
     pub fn normalize_settings(&self, model: &str, effort: Option<&str>) -> Value {
         let entry = self.models.iter().find(|(_, value)| value.native == model);
         let known = entry.map(|(id, _)| id.clone());

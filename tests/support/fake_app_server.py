@@ -87,6 +87,7 @@ def startup_notifications():
 initialized = False
 native_turn_id = 'turn-exact'
 resume_usage = None
+resuming = False
 thread_id = 'thread-exact'
 for line in sys.stdin:
     request = json.loads(line)
@@ -117,6 +118,7 @@ for line in sys.stdin:
                     next_cursor = 'page-two'
             response(request, {'data': data, 'nextCursor': next_cursor})
         elif method in ('thread/start', 'thread/resume'):
+            resuming = method == 'thread/resume'
             if args.persistent:
                 from pathlib import Path
                 storage = Path(os.environ['CODEX_HOME']) / 'sessions'
@@ -173,6 +175,18 @@ for line in sys.stdin:
                 elif resume_usage != 'late':
                     note('thread/tokenUsage/updated', previous_usage)
             response(request, {'turn': turn()})
+            if resuming and args.scenario.startswith('model_warning:'):
+                variant = args.scenario.split(':')[1]
+                previous = 'gpt-6.1-sol' if variant != 'wrong_previous' else 'gpt-5.5'
+                current = params['model'] if variant != 'wrong_current' else 'gpt-5.5'
+                warning = {
+                    'threadId': thread_id if variant != 'wrong_thread' else 'foreign-thread',
+                    'message': (f'This session was recorded with model `{previous}` but is resuming with `{current}`. '
+                                f'Consider switching back to `{previous}` as it may affect Codex performance.'),
+                }
+                if variant == 'extra':
+                    warning['extra'] = True
+                note('warning', warning)
             if resume_usage == 'late':
                 note('thread/tokenUsage/updated', previous_usage)
             if args.scenario.startswith('turn_startup:'):

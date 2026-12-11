@@ -954,7 +954,14 @@ configured `skip_host_skill_discovery` feature. Require the exact observed
 message naming only that feature and the configured native home's
 `config.toml`, the current thread ID, and exactly the two schema fields
 `message` and `threadId`. This applies also to a notification queued while
-awaiting the turn/start response. All other thread warnings fail closed.
+awaiting the turn/start response.
+
+When resuming a thread with a different model, consume the observed native
+model-switch warning as private metadata. Require the same two fields and
+current thread ID, with the exact message naming the confirmed, non-rerouted
+model from the receipt acknowledged at the delta base and the requested native
+model. Resolve both against the admitted catalog. Other thread warnings
+fail closed.
 
 During a bound turn, consume the native `account/rateLimits/updated`
 notification as private informational metadata. Validate the pinned notification,

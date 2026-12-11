@@ -6,6 +6,7 @@ use crate::{
         RuntimeError, RuntimeOutcome, RuntimeRequest, parse_json, timestamp, validate_native,
         validate_profile, validate_request,
     },
+    receipts::AcknowledgedTurn,
     usage::UsageTracker,
 };
 use chrono::Utc;
@@ -141,7 +142,7 @@ pub struct AppServer {
     receiver: mpsc::Receiver<Result<Value, RuntimeError>>,
     readers: Vec<JoinHandle<()>>,
     pending: VecDeque<Value>,
-    acknowledged_prior_turn: Option<String>,
+    acknowledged_prior_turn: Option<AcknowledgedTurn>,
     diagnostic: NativeDiagnostic,
     next_id: u64,
     used: bool,
@@ -377,7 +378,7 @@ impl AppServer {
             return Ok(result);
         }
     }
-    pub(crate) fn set_acknowledged_prior_turn(&mut self, turn: Option<String>) {
+    pub(crate) fn set_acknowledged_prior_turn(&mut self, turn: Option<AcknowledgedTurn>) {
         self.acknowledged_prior_turn = turn;
     }
 
@@ -479,6 +480,18 @@ impl AppServer {
                 .ok_or(RuntimeError::InvalidTaskInput)?,
         )?;
         crate::tool_policy::validate_selection(&selected.model, Some(&selected.effort))?;
+        let model_switch_warning = self
+            .acknowledged_prior_turn
+            .as_ref()
+            .and_then(|prior| catalog.native_model(prior.model.as_deref()?))
+            .filter(|previous| request.thread_id.is_some() && *previous != selected.model)
+            .map(|previous| {
+                format!(
+                    "This session was recorded with model `{previous}` but is resuming with `{}`. \
+                     Consider switching back to `{previous}` as it may affect Codex performance.",
+                    selected.model
+                )
+            });
         let mut config = tool_overrides();
         config["model_catalog_json"] = json!(self.config.tool_catalog);
         config["model_reasoning_effort"] = json!(selected.effort);
@@ -547,7 +560,11 @@ impl AppServer {
         if response["turn"]["status"] != "inProgress" {
             return Err(RuntimeError::ExecutionFailed);
         }
-        if self.acknowledged_prior_turn.as_deref() == Some(turn.as_str()) {
+        if self
+            .acknowledged_prior_turn
+            .as_ref()
+            .is_some_and(|prior| prior.id == turn)
+        {
             return Err(RuntimeError::ContextMismatch);
         }
         self.turn = Some(turn.clone());
@@ -600,7 +617,11 @@ impl AppServer {
                     && request.thread_id.is_some()
                     && method == "thread/tokenUsage/updated"
                     && event_thread == Some(thread.as_str())
-                    && event_turn == self.acknowledged_prior_turn.as_deref()
+                    && event_turn
+                        == self
+                            .acknowledged_prior_turn
+                            .as_ref()
+                            .map(|prior| prior.id.as_str())
                 {
                     validate_native("ThreadTokenUsageUpdatedNotification", params)?;
                     continue;
@@ -618,8 +639,12 @@ impl AppServer {
                         ),
                         self.config.native_home.join("config.toml").display()
                     );
+                    let reviewed_warning = params["message"] == expected
+                        || model_switch_warning
+                            .as_ref()
+                            .is_some_and(|expected| params["message"] == expected.as_str());
                     if params["threadId"].as_str() != Some(thread.as_str())
-                        || params["message"] != expected
+                        || !reviewed_warning
                         || params.as_object().is_none_or(|fields| fields.len() != 2)
                     {
                         return Err(RuntimeError::RuntimeUnavailable);

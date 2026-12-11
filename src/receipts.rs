@@ -20,6 +20,12 @@ pub struct ReceiptStore {
     pool: SqlitePool,
     _owner: Arc<File>,
 }
+
+pub(crate) struct AcknowledgedTurn {
+    pub id: String,
+    pub model: Option<String>,
+}
+
 fn get(row: &sqlx::sqlite::SqliteRow, name: &str) -> Result<String, WorkerError> {
     Ok(row.try_get(name)?)
 }
@@ -133,7 +139,7 @@ impl ReceiptStore {
     pub(crate) async fn reserve_with_prior_turn(
         &self,
         p: &Value,
-    ) -> Result<(Option<String>, Option<String>), WorkerError> {
+    ) -> Result<(Option<String>, Option<AcknowledgedTurn>), WorkerError> {
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query("SELECT * FROM conversations WHERE room_id=? AND agent_id=?")
             .bind(p["roomId"].as_str().unwrap())
@@ -233,7 +239,7 @@ impl ReceiptStore {
             .map(|e| e["eventId"].clone())
             .collect();
         if !new {
-            let old_receipts = sqlx::query("SELECT source_ids,ack,thread_id,turn_id,end_revision FROM receipts WHERE conversation_id=? AND generation=? AND phase='completed'")
+            let old_receipts = sqlx::query("SELECT source_ids,ack,thread_id,turn_id,end_revision,result FROM receipts WHERE conversation_id=? AND generation=? AND phase='completed'")
                 .bind(p["conversation"]["id"].as_str().unwrap())
                 .bind(p["conversation"]["generation"].as_i64().unwrap())
                 .fetch_all(&mut *tx).await?;
@@ -244,16 +250,30 @@ impl ReceiptStore {
                             .map_err(|_| WorkerError::RuntimeUnavailable)?;
                         // The previous native turn must come from the same
                         // thread and the receipt acknowledged at the delta base.
-                        let stored_turn: Option<String> = old.try_get("turn_id")?;
-                        if old.try_get::<i64, _>("end_revision")?
+                        let matches_base = old.try_get::<i64, _>("end_revision")?
                             == p["context"]["baseRevision"].as_i64().unwrap()
-                            && ack["consumedRevision"] == p["context"]["baseRevision"]
-                            && stored_turn.is_some()
-                        {
+                            && ack["consumedRevision"] == p["context"]["baseRevision"];
+                        let stored_turn: Option<String> = old.try_get("turn_id")?;
+                        if let (true, Some(id)) = (matches_base, stored_turn) {
                             if prior_turn.is_some() {
                                 return Err(WorkerError::ContextMismatch);
                             }
-                            prior_turn = stored_turn;
+                            let result = old
+                                .try_get::<Option<String>, _>("result")?
+                                .as_deref()
+                                .map(serde_json::from_str::<Value>)
+                                .transpose()
+                                .map_err(|_| WorkerError::RuntimeUnavailable)?
+                                .unwrap_or(Value::Null);
+                            let effective = &result["effectiveSettings"];
+                            let model = if effective["confirmation"] == "confirmed"
+                                && effective["reroutedModel"].is_null()
+                            {
+                                effective["model"].as_str().map(str::to_owned)
+                            } else {
+                                None
+                            };
+                            prior_turn = Some(AcknowledgedTurn { id, model });
                         }
                         if ids.contains(&ack["replyEventId"]) {
                             return Err(WorkerError::ContextMismatch);

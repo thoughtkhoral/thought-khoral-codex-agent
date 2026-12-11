@@ -3,7 +3,7 @@ use crate::{
     app_server::AppServer,
     config::Config,
     protocol::{RuntimeError, RuntimeRequest, validate_request},
-    receipts::ReceiptStore,
+    receipts::{AcknowledgedTurn, ReceiptStore},
 };
 use serde_json::Value;
 use std::{
@@ -216,12 +216,12 @@ impl Worker {
         &self,
         packet: Value,
         thread_id: Option<String>,
-        prior_turn_id: Option<String>,
+        prior_turn: Option<AcknowledgedTurn>,
         token: CancellationToken,
         terminal: Arc<AsyncMutex<()>>,
     ) -> Result<Value, WorkerError> {
         let mut server = AppServer::spawn(self.inner.config.clone()).await?;
-        server.set_acknowledged_prior_turn(prior_turn_id);
+        server.set_acknowledged_prior_turn(prior_turn);
         let task = packet["taskId"].as_str().unwrap().to_owned();
         let store = self.inner.store.clone();
         let turn_store = store.clone();

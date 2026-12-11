@@ -207,6 +207,67 @@ async fn restart_discards_only_queued_usage_from_the_acknowledged_prior_turn() {
 }
 
 #[tokio::test]
+async fn resume_accepts_only_the_warning_for_the_acknowledged_model_switch() {
+    for variant in [
+        "valid",
+        "wrong_previous",
+        "wrong_current",
+        "wrong_thread",
+        "extra",
+        "unchanged",
+    ] {
+        let mut f = worker_fixture(&format!("model_warning:{variant}"));
+        f.config.model_allowlist.push("blocked".into());
+        f.config.arguments.push("--persistent".into());
+        let db = f.directory.path().join("receipts.sqlite");
+        let packet = request().packet;
+        let worker = Worker::open(f.config.clone(), &db).await.unwrap();
+        let baseline = worker.execute(packet.clone()).await.unwrap();
+        let ack = acknowledgement(&packet, &baseline);
+        let mut next = continuation(&packet, &ack);
+        if variant != "unchanged" {
+            next["model"] = json!("blocked");
+        }
+        worker
+            .acknowledge(packet["taskId"].as_str().unwrap(), ack)
+            .await
+            .unwrap();
+        drop(worker);
+        let worker = Worker::open(f.config.clone(), &db).await.unwrap();
+        let outcome = worker.execute(next).await;
+        match variant {
+            "valid" => {
+                let result = outcome.unwrap();
+                assert_eq!(result["effectiveSettings"]["model"], "blocked");
+                assert_eq!(result["effectiveSettings"]["confirmation"], "confirmed");
+                assert_eq!(result["assistantText"], "Maya proposed green.");
+            }
+            "wrong_thread" => assert_eq!(outcome.unwrap_err(), WorkerError::ContextMismatch),
+            _ => assert_eq!(
+                outcome.unwrap_err(),
+                WorkerError::RuntimeUnavailable,
+                "{variant}"
+            ),
+        }
+        let records = f.records();
+        assert_eq!(
+            records
+                .iter()
+                .filter(|r| r["request"]["method"] == "thread/start")
+                .count(),
+            1
+        );
+        assert_eq!(
+            records
+                .iter()
+                .filter(|r| r["request"]["method"] == "thread/resume")
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
 async fn missing_native_history_never_falls_back_to_a_new_thread() {
     let mut f = worker_fixture("success");
     f.config.arguments.push("--persistent".into());
