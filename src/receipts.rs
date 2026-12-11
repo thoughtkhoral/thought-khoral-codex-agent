@@ -209,11 +209,13 @@ impl ReceiptStore {
         // Every substitution must be an acknowledged reply in this exact native thread.
         let mut prior = p["context"]["baseRevision"].as_u64().unwrap();
         for binding in p["context"]["nativeReplyBindings"].as_array().unwrap() {
-            let receipt = sqlx::query("SELECT * FROM receipts WHERE task_id=?")
-                .bind(binding["sourceTaskId"].as_str().unwrap())
-                .fetch_optional(&mut *tx)
-                .await?
-                .ok_or(WorkerError::ContextMismatch)?;
+            let receipt = sqlx::query(
+                "SELECT phase,conversation_id,generation,thread_id,ack FROM receipts WHERE task_id=?",
+            )
+            .bind(binding["sourceTaskId"].as_str().unwrap())
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(WorkerError::ContextMismatch)?;
             let ack: Value = serde_json::from_str(
                 &get(&receipt, "ack").map_err(|_| WorkerError::ContextMismatch)?,
             )
@@ -239,10 +241,11 @@ impl ReceiptStore {
             .map(|e| e["eventId"].clone())
             .collect();
         if !new {
-            let old_receipts = sqlx::query("SELECT source_ids,ack,thread_id,turn_id,end_revision,result FROM receipts WHERE conversation_id=? AND generation=? AND phase='completed'")
+            let old_receipts = sqlx::query("SELECT task_id,source_ids,ack,thread_id,turn_id,end_revision FROM receipts WHERE conversation_id=? AND generation=? AND phase='completed'")
                 .bind(p["conversation"]["id"].as_str().unwrap())
                 .bind(p["conversation"]["generation"].as_i64().unwrap())
                 .fetch_all(&mut *tx).await?;
+            let mut prior_binding = None;
             for old in old_receipts {
                 if old.try_get::<Option<String>, _>("thread_id")? == thread {
                     if let Some(ack) = old.try_get::<Option<String>, _>("ack")? {
@@ -255,25 +258,9 @@ impl ReceiptStore {
                             && ack["consumedRevision"] == p["context"]["baseRevision"];
                         let stored_turn: Option<String> = old.try_get("turn_id")?;
                         if let (true, Some(id)) = (matches_base, stored_turn) {
-                            if prior_turn.is_some() {
+                            if prior_binding.replace((get(&old, "task_id")?, id)).is_some() {
                                 return Err(WorkerError::ContextMismatch);
                             }
-                            let result = old
-                                .try_get::<Option<String>, _>("result")?
-                                .as_deref()
-                                .map(serde_json::from_str::<Value>)
-                                .transpose()
-                                .map_err(|_| WorkerError::RuntimeUnavailable)?
-                                .unwrap_or(Value::Null);
-                            let effective = &result["effectiveSettings"];
-                            let model = if effective["confirmation"] == "confirmed"
-                                && effective["reroutedModel"].is_null()
-                            {
-                                effective["model"].as_str().map(str::to_owned)
-                            } else {
-                                None
-                            };
-                            prior_turn = Some(AcknowledgedTurn { id, model });
                         }
                         if ids.contains(&ack["replyEventId"]) {
                             return Err(WorkerError::ContextMismatch);
@@ -301,6 +288,28 @@ impl ReceiptStore {
                 if ids.iter().any(|id| old.contains(id)) {
                     return Err(WorkerError::ContextMismatch);
                 }
+            }
+            if let Some((task, id)) = prior_binding {
+                let result: Option<String> =
+                    sqlx::query_scalar("SELECT result FROM receipts WHERE task_id=?")
+                        .bind(task)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                let result = result
+                    .as_deref()
+                    .map(serde_json::from_str::<Value>)
+                    .transpose()
+                    .map_err(|_| WorkerError::RuntimeUnavailable)?
+                    .unwrap_or(Value::Null);
+                let effective = &result["effectiveSettings"];
+                let model = if effective["confirmation"] == "confirmed"
+                    && effective["reroutedModel"].is_null()
+                {
+                    effective["model"].as_str().map(str::to_owned)
+                } else {
+                    None
+                };
+                prior_turn = Some(AcknowledgedTurn { id, model });
             }
         }
         if new {
@@ -333,7 +342,28 @@ impl ReceiptStore {
         Ok(())
     }
     pub async fn bind_turn(&self, task: &str, thread: &str, turn: &str) -> Result<(), WorkerError> {
-        if sqlx::query("UPDATE receipts SET turn_id=? WHERE task_id=? AND phase='running' AND thread_id=? AND turn_id IS NULL").bind(turn).bind(task).bind(thread).execute(&self.pool).await?.rows_affected()!=1{return Err(WorkerError::ConversationInterrupted)}
+        // Hold the writer lock across the history check and binding, even across room scopes.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let already_bound: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM receipts AS previous WHERE previous.thread_id=? AND previous.turn_id=?)
+             FROM receipts WHERE task_id=? AND phase='running' AND thread_id=? AND turn_id IS NULL",
+        )
+        .bind(thread)
+        .bind(turn)
+        .bind(task)
+        .bind(thread)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(WorkerError::ConversationInterrupted)?;
+        if already_bound {
+            return Err(WorkerError::ContextMismatch);
+        }
+        sqlx::query("UPDATE receipts SET turn_id=? WHERE task_id=?")
+            .bind(turn)
+            .bind(task)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(())
     }
     pub async fn complete(

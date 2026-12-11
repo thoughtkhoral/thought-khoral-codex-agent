@@ -560,15 +560,8 @@ impl AppServer {
         if response["turn"]["status"] != "inProgress" {
             return Err(RuntimeError::ExecutionFailed);
         }
-        if self
-            .acknowledged_prior_turn
-            .as_ref()
-            .is_some_and(|prior| prior.id == turn)
-        {
-            return Err(RuntimeError::ContextMismatch);
-        }
-        self.turn = Some(turn.clone());
         turn_bound(thread.clone(), turn.clone()).await?;
+        self.turn = Some(turn.clone());
         let mut usage = UsageTracker::new(
             thread.clone(),
             turn.clone(),

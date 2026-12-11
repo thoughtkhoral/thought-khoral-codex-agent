@@ -207,6 +207,63 @@ async fn restart_discards_only_queued_usage_from_the_acknowledged_prior_turn() {
 }
 
 #[tokio::test]
+async fn continuation_rejects_a_native_turn_id_from_earlier_in_the_same_thread() {
+    let mut f = worker_fixture("reused_historical_turn");
+    f.config.arguments.push("--persistent".into());
+    let db = f.directory.path().join("receipts.sqlite");
+    let worker = Worker::open(f.config.clone(), &db).await.unwrap();
+    let first = request().packet;
+    let first_task = first["taskId"].as_str().unwrap();
+    let first_result = worker.execute(first.clone()).await.unwrap();
+    let first_ack = acknowledgement(&first, &first_result);
+    worker
+        .acknowledge(first_task, first_ack.clone())
+        .await
+        .unwrap();
+
+    let second = continuation(&first, &first_ack);
+    let second_task = second["taskId"].as_str().unwrap();
+    let second_result = worker.execute(second.clone()).await.unwrap();
+    let mut second_ack = acknowledgement(&second, &second_result);
+    second_ack["replyEventId"] = json!("00000019-1111-4111-8111-000000000019");
+    second_ack["replySequence"] = json!(9);
+    worker
+        .acknowledge(second_task, second_ack.clone())
+        .await
+        .unwrap();
+    drop(worker);
+
+    let mut third = continuation(&second, &second_ack);
+    third["taskId"] = json!("00000020-1111-4111-8111-000000000020");
+    third["triggerEventId"] = json!("00000021-1111-4111-8111-000000000021");
+    third["context"]["baseRevision"] = second["context"]["revision"].clone();
+    third["context"]["revision"] = json!(10);
+    third["context"]["entries"][0]["eventId"] = third["triggerEventId"].clone();
+    third["context"]["entries"][0]["sequence"] = json!(10);
+    third["context"]["nativeReplyBindings"][0]["sequence"] = second_ack["replySequence"].clone();
+    third["context"]["digest"] =
+        json!(thought_khoral_codex_agent::protocol::context_digest(&third).unwrap());
+
+    let worker = Worker::open(f.config.clone(), &db).await.unwrap();
+    let third_task = third["taskId"].as_str().unwrap().to_owned();
+    assert_eq!(
+        worker.execute(third).await,
+        Err(WorkerError::ContextMismatch)
+    );
+    let rejected = worker.receipt(&third_task).await.unwrap();
+    assert_eq!(rejected["phase"], "interrupted");
+    assert_eq!(rejected["result"], Value::Null);
+    assert_eq!(
+        worker.receipt(first_task).await.unwrap()["result"],
+        first_result
+    );
+    assert_eq!(
+        worker.receipt(second_task).await.unwrap()["result"],
+        second_result
+    );
+}
+
+#[tokio::test]
 async fn resume_accepts_only_the_warning_for_the_acknowledged_model_switch() {
     for variant in [
         "valid",
@@ -369,6 +426,7 @@ async fn provider_denial_has_no_fallback_and_never_persists_success() {
 #[tokio::test]
 async fn four_global_slots_limit_different_rooms_and_shutdown_reaps_all_work() {
     let mut f = worker_fixture("hang");
+    f.config.arguments.push("--persistent".into());
     f.config.deadline = std::time::Duration::from_secs(10);
     let worker = Worker::open(
         f.config.clone(),

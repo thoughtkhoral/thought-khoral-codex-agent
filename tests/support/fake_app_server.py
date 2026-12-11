@@ -138,6 +138,10 @@ for line in sys.stdin:
             thread = {'id': thread_id, 'cliVersion': '0.160.0', 'createdAt': 1, 'updatedAt': 1, 'cwd': params['cwd'], 'ephemeral': False, 'modelProvider': 'openai', 'preview': '', 'projectId': None, 'sessionId': 'synthetic-session', 'source': 'appServer', 'status': {'type': 'idle'}, 'turns': []}
             response(request, {'thread': thread, 'model': params['model'], 'reasoningEffort': None if args.scenario == 'null_effort' else params['config']['model_reasoning_effort'], 'modelProvider': 'openai', 'approvalPolicy': 'never', 'approvalsReviewer': 'user', 'cwd': params['cwd'], 'sandbox': {'type': 'readOnly', 'networkAccess': False}})
         elif method == 'turn/start':
+            if args.scenario == 'reused_historical_turn':
+                context = json.loads(params['input'][0]['text'])['context']
+                if context['baseRevision'] == 8:
+                    native_turn_id = 'turn-exact'
             if args.scenario.startswith('feature_warning:'):
                 variant = args.scenario.split(':')[1]
                 message = ('Under-development features enabled: skip_host_skill_discovery. '
